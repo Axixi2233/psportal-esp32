@@ -1,10 +1,10 @@
 # PS Portal ESP32 引导固件 (`psportal-esp32`)
 
-适用于 **PlayStation Portal（≤ 7.x / Android 13）** 的独立 ESP32（默认 **ESP32-S3**，同时支持 ESP32-WROOM-32 / ESP32-C3）引导与控制台自动部署固件。
+适用于 **PlayStation Portal（已验证 6.0.0 / 7.3.0，建议 ≤ 7.3.0 / Android 13）** 的独立 ESP32（默认 **ESP32-S3**，同时支持 ESP32-WROOM-32 / ESP32-C3）引导与控制台自动部署固件。
 
 本项目 Fork 自 [milh0usec/psportal-6.0.0-root](https://github.com/milh0usec/psportal-6.0.0-root)（源自 [Sy1ens/qLiteOut](https://codeberg.org/Sy1ens/qLiteOut)），保留上游完整提交历史，并针对国内网络环境与 **[PS Portal 控制台 (`psportal-console`)](https://github.com/Axixi2233/psportal-console)** 做了深度适配与开箱整合。
 
-> **English Summary:** Standalone ESP32-S3 / ESP32 / ESP32-C3 boot firmware for PlayStation Portal (FW ≤ 7.x, Android 13). Built on `milh0usec/psportal-6.0.0-root` and `Sy1ens/qLiteOut`, adding bundled [psportal-console](https://github.com/Axixi2233/psportal-console) auto-install & loopback wireless ADB authorization, domestic Captive Portal probe support, signed-out PSN login route handling in `main/http_server.c`, and `--export` for one-click 4 MB merged firmware images. **Not compatible with PS Portal 8.0.0 (Android 15).**
+> **English Summary:** Standalone ESP32-S3 / ESP32 / ESP32-C3 boot firmware for PlayStation Portal (verified on 6.0.0 / 7.3.0, recommended ≤ 7.3.0 / Android 13). Built on `milh0usec/psportal-6.0.0-root` and `Sy1ens/qLiteOut`, adding bundled [psportal-console](https://github.com/Axixi2233/psportal-console) auto-install & loopback wireless ADB authorization, domestic Captive Portal probe support, signed-out PSN login route handling in `main/http_server.c`, and `--export` for one-click 4 MB merged firmware images. **7.3.2 has community TLS alert 46 reports on `dwc.dl.playstation.net`; 8.0.0 (Android 15) is not compatible.**
 
 ---
 
@@ -17,7 +17,7 @@
 2. **兼容国内 Wi-Fi 联网校验节点（Captive Portal）**：
    - 在 `tools/make_certs.py`（`SANS`）和 `main/http_server.c`（`PROBE_HOSTS`）加入 `connect.rom.miui.com` 与 `connectivitycheck.platform.hicloud.com`；
    - 在 Portal 控制台开启「联网校验: 国内」免代理上网后，日后冷重启切回 ESP32 热点依然能顺利通过 `204` 联网探测。
-3. **兼容未登录 PSN 的 7.x 机器**：
+3. **兼容未登录 PSN 的 ≤ 7.3.0 机器**：
    - 在 ESP32 固件端 `main/http_server.c` 同步支持 `ca.account.sony.com/api/authz/v3/oauth/authorize` 引导路由与内嵌静态资源（与上游 PR #2 的 Python 测试服一致）；
    - 即使机器未登录 PSN 且被官方提示“需升级至 8.0.0 才能登录”，也能直接从 PSN 登录页触发引导。
 4. **一键导出 4 MB 单文件成品固件（`--export`）**：
@@ -30,7 +30,8 @@
 | PS Portal 系统版本 | 兼容状态 | 说明 |
 | --- | --- | --- |
 | **5.1.0** | 支持 | 使用默认 `www/` 链（不加 `--fw73`） |
-| **6.0.0 / 7.x（Android 13）** | **推荐支持** | 使用 `--fw73 --apk` 链；已实测自动引导、部署 Portal 控制台与开启无线 ADB |
+| **6.0.0 / 7.3.0（建议 ≤ 7.3.0，Android 13）** | **推荐支持** | 使用 `--fw73 --apk` 链；已实测自动引导、部署 Portal 控制台与开启无线 ADB |
+| **7.3.2** | **待确认 / 已有失败反馈** | 社区已反馈在更新检测（`dwc.dl.playstation.net`）触发 TLS 46 证书拒绝，其余入口尚未证实可用，**建议停留在 ≤ 7.3.0** |
 | **8.0.0（Android 15）** | **暂不支持** | 8.0.0 升级至 Android 15 后系统不再信任原有引导证书链，**切勿升级** |
 
 > **休眠 vs 冷重启说明**
@@ -78,7 +79,7 @@
 ### 常用命令（在激活 ESP-IDF 的终端下执行）
 
 ```bash
-# 1. 编译并直接烧录至 ESP32-S3（PS Portal 6.0.0 / 7.x + 内置 Portal 控制台）
+# 1. 编译并直接烧录至 ESP32-S3（PS Portal 6.0.0 / 7.3.0 + 内置 Portal 控制台）
 python tools/build_and_flash.py --target esp32s3 --fw73 --apk --port COM9
 
 # 2. 仅编译并导出 4 MB 单文件合集固件（输出到 firmware-export/）
@@ -99,7 +100,7 @@ python tools/build_and_flash.py --target esp32c3 --fw73 --apk --port COM9
 
 ---
 
-## 上手使用步骤（PS Portal 6.0.0 / 7.x）
+## 上手使用步骤（PS Portal 6.0.0 / 7.3.0）
 
 1. 给烧录好固件的 ESP32-S3 通电，等待出现开放 Wi-Fi 热点 **`PSPortalJailbreak`**（`192.168.4.1`）。
 2. 让 PS Portal 连接 **`PSPortalJailbreak`**（无需外网）：
