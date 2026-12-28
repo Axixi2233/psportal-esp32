@@ -12,8 +12,17 @@ main/generated/web_content.h
 # Generated at build time by tools/make_certs.py — never committed
 certs/
 
+# Exported prebuilt firmware bundles (publish via Releases instead)
+firmware-export/
+
 # Cached downloads (intermediate chain, optional launcher APK)
 .cache/
+
+# Local IDE / personal backup safety net
+.idea/
+*.iml
+portal-backup/
+portal-stock-apks/
 
 # Python / macOS / local logs
 __pycache__/

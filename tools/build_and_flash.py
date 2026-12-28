@@ -50,16 +50,15 @@ HERE = Path(__file__).resolve().parent          # tools/
 PROJ = HERE.parent                              # project root
 REPO = PROJ                                     # standalone repo root
 
-DEFAULT_TARGET = "esp32"
+DEFAULT_TARGET = "esp32s3"
 
-VULCAN_VERSION = "v0.37.1"
-VULCAN_BASE = (f"https://github.com/krishnanunnir/vulcan-launcher"
-               f"/releases/download/{VULCAN_VERSION}")
-VULCAN_APK_URL = f"{VULCAN_BASE}/vulcan-launcher.apk"
-VULCAN_SUMS_URL = f"{VULCAN_BASE}/SHA256SUMS"
-VULCAN_SHA256 = ("34367f055229ee9255186e8de9e588a142f1c1900834c71e0b0f41932d96184e")
+DEFAULT_LAUNCHER_APK = PROJ / "payloads" / "portal-console.apk"
+DEFAULT_LAUNCHER_PKG = "cn.axi.psportal"
+DEFAULT_LAUNCHER_ACTIVITY = "cn.axi.psportal.PortalLauncherActivity"
 
 APK_PARTITION_OFFSET = 0x300000
+APK_PARTITION_SIZE = 0x100000
+FLASH_TOTAL_SIZE = 0x400000
 
 CACHE = PROJ / ".cache"
 BUILD_DIR = PROJ / "build"
@@ -207,32 +206,67 @@ def sha256_file(path: Path) -> str:
 
 
 def get_apk(apk_path: str | None) -> Path:
-    """Return a verified local path to the launcher APK."""
-    if apk_path:
-        apk = Path(apk_path)
-    else:
-        CACHE.mkdir(exist_ok=True)
-        apk = CACHE / "vulcan-launcher.apk"
-        if not apk.exists():
-            print(f"downloading Vulcan {VULCAN_VERSION} ...")
-            urllib.request.urlretrieve(VULCAN_APK_URL, apk)
-
-    got = sha256_file(apk)
-    if got != VULCAN_SHA256:
-        sys.exit(f"APK sha256 mismatch!\n  want {VULCAN_SHA256}\n  got  {got}\n"
-                 f"  ({apk})")
-    if not apk_path:
-        try:
-            sums = urllib.request.urlopen(VULCAN_SUMS_URL, timeout=30).read().decode()
-            upstream = sums.split()[0]
-            if upstream != VULCAN_SHA256:
-                print(f"WARNING: upstream SHA256SUMS ({upstream}) differs from "
-                      f"the pinned hash; trusting the pin.")
-        except Exception as e:  # noqa: BLE001 - network hiccup must not block
-            print(f"NOTE: could not fetch upstream SHA256SUMS ({e}); "
-                  f"pin verified locally.")
-    print(f"APK ok: {apk} ({apk.stat().st_size} bytes)")
+    """Return a verified local path to the launcher APK (default: Portal Console)."""
+    apk = Path(apk_path) if apk_path else DEFAULT_LAUNCHER_APK
+    if not apk.is_file():
+        sys.exit(f"Launcher APK not found: {apk}\n"
+                 f"Provide --apk-path <path-to-apk> or place portal-console.apk at {DEFAULT_LAUNCHER_APK}")
+    size = apk.stat().st_size
+    if size < 22 or size > APK_PARTITION_SIZE:
+        sys.exit(f"Launcher APK size invalid ({size} bytes; must be <= {APK_PARTITION_SIZE} bytes): {apk}")
+    with apk.open("rb") as f:
+        head = f.read(4)
+    if head != b"PK\x03\x04":
+        sys.exit(f"Launcher APK does not start with ZIP magic PK\\x03\\x04: {apk}")
+    print(f"APK ok: {apk} ({size} bytes, sha256={sha256_file(apk)[:16]}...)")
     return apk
+
+
+def build_padded_apk_partition(apk: Path) -> Path:
+    """Pad APK to the full 1 MiB launcher partition with 0xFF so stale bytes from
+    previously flashed larger APKs can never confuse apk_store.c's EOCD scan."""
+    data = apk.read_bytes()
+    padded = bytearray(b"\xff" * APK_PARTITION_SIZE)
+    padded[:len(data)] = data
+    out = BUILD_DIR / "launcher_partition.bin"
+    out.write_bytes(padded)
+    return out
+
+
+def export_firmware_bundle(export_dir: Path, target: str, apk: Path | None) -> None:
+    """Export both a single merged 4MB .bin (flash at 0x0) and split parts/."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    parts_dir = export_dir / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+
+    boot_path = BUILD_DIR / "bootloader" / "bootloader.bin"
+    part_path = BUILD_DIR / "partition_table" / "partition-table.bin"
+    app_path = BUILD_DIR / "esp32_psportal.bin"
+    for p in (boot_path, part_path, app_path):
+        if not p.is_file():
+            sys.exit(f"Missing build artifact for export: {p}")
+
+    shutil.copyfile(boot_path, parts_dir / "bootloader.bin")
+    shutil.copyfile(part_path, parts_dir / "partition-table.bin")
+    shutil.copyfile(app_path, parts_dir / "esp32_psportal.bin")
+
+    merged = bytearray(b"\xff" * FLASH_TOTAL_SIZE)
+    boot = boot_path.read_bytes()
+    part = part_path.read_bytes()
+    app = app_path.read_bytes()
+    boot_offset = 0x1000 if target == "esp32" else 0x0
+    merged[boot_offset:boot_offset + len(boot)] = boot
+    merged[0x8000:0x8000 + len(part)] = part
+    merged[0x10000:0x10000 + len(app)] = app
+    if apk is not None:
+        apk_bytes = apk.read_bytes()
+        merged[APK_PARTITION_OFFSET:APK_PARTITION_OFFSET + len(apk_bytes)] = apk_bytes
+        shutil.copyfile(apk, parts_dir / apk.name)
+
+    merged_path = export_dir / f"{target}-psportal-merged.bin"
+    merged_path.write_bytes(merged)
+    print(f"exported merged firmware: {merged_path} ({len(merged)} bytes, "
+          f"sha256={sha256_file(merged_path)})")
 
 
 def stage_apk_variant() -> tuple[Path, int]:
@@ -266,7 +300,11 @@ def stage_apk_variant() -> tuple[Path, int]:
     return variant, dex_size
 
 
-def stage_fw73_variant(with_apk: bool = False) -> Path:
+def stage_fw73_variant(
+    with_apk: bool = False,
+    launcher_pkg: str = DEFAULT_LAUNCHER_PKG,
+    launcher_activity: str = DEFAULT_LAUNCHER_ACTIVITY,
+) -> Path:
     """Stage build/www_fw73 from 7_3_0_WIP for Portal firmware 7.3.0.
 
     The stock www/ chain targets 5.1.0 (and likely 6.x); running it on a
@@ -340,9 +378,31 @@ def stage_fw73_variant(with_apk: bool = False) -> Path:
         # steps. Flip ro.vendor.disable.forbid_installapk to 1 in the property
         # area (byte at leaf-name offset+24, located dynamically), fetch the
         # launcher APK into /data/local/tmp (pm refuses app-data paths), install
-        # and start it, then re-arm ADB (service.adb.tcp.port in adbd context +
-        # ctl.restart adbd in usbd context) so adbd stays listening on TCP 5555.
-        new_rc = '''var rcLines = [
+        # and start it, grant Portal Console permissions + persist its local ADB
+        # key if applicable, then re-arm ADB so adbd stays listening on TCP 5555.
+        extra_portal_lines = ""
+        if launcher_pkg == "cn.axi.psportal":
+            extra_portal_lines = '''
+          "pm grant cn.axi.psportal android.permission.WRITE_SECURE_SETTINGS >/dev/null 2>&1",
+          "appops set cn.axi.psportal WRITE_SETTINGS allow >/dev/null 2>&1",
+          "appops set cn.axi.psportal GET_USAGE_STATS allow >/dev/null 2>&1",'''
+        if launcher_pkg == "cn.axi.psportal":
+            launch_and_adb_lines = f'''
+          "am start -n {launcher_pkg}/{launcher_activity} >> $P 2>&1; echo AMRC=$? >> $P; chmod 644 $P",
+          "PUB=; i=0; while [ -z \\"$PUB\\" ] && [ $i -lt 8 ]; do PUB=$(logcat -d -s PortalConsole:I 2>/dev/null | grep PORTAL_ADB_PUBKEY= | tail -n 1 | sed s/.*PORTAL_ADB_PUBKEY=//); [ -n \\"$PUB\\" ] || sleep 1; i=$((i+1)); done",
+          "if [ -n \\"$PUB\\" ] && ! grep -qF portal@local /data/misc/adb/adb_keys 2>/dev/null; then echo \\"$PUB\\" >> /data/misc/adb/adb_keys; chmod 644 /data/misc/adb/adb_keys; fi",
+          "echo PUBLEN=${{#PUB}} ADBKEYS=$(grep -c portal@local /data/misc/adb/adb_keys 2>/dev/null) >> $P; chmod 644 $P",
+          "curl -s --data-binary @$P http://192.168.4.1/rb >/dev/null 2>&1",
+          "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555",
+          "echo -n u:r:usbd:s0>/proc/self/attr/current;setprop ctl.restart adbd; sleep 1",
+          "echo -n u:r:shell:s0 > /proc/self/attr/current; am start -n {launcher_pkg}/{launcher_activity} >/dev/null 2>&1"'''
+        else:
+            launch_and_adb_lines = f'''
+          "am start -n {launcher_pkg}/{launcher_activity} >> $P 2>&1; echo AMRC=$? >> $P; chmod 644 $P",
+          "curl -s --data-binary @$P http://192.168.4.1/rb >/dev/null 2>&1",
+          "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555",
+          "echo -n u:r:usbd:s0>/proc/self/attr/current;setprop ctl.restart adbd; sleep 1"'''
+        new_rc = f'''var rcLines = [
           "#!/system/bin/sh",
           "echo -n u:r:shell:s0 > /proc/self/attr/current",
           "unset CLASSPATH",
@@ -361,17 +421,13 @@ def stage_fw73_variant(with_apk: bool = False) -> Path:
           "R=1; i=0; while [ $R -ne 0 ] && [ $i -lt 3 ]; do pm install -r -g $L >> $P 2>&1; R=$?; i=$((i+1)); if [ $R -ne 0 ]; then sleep 2; fi; done; echo PMRC=$R >> $P; chmod 644 $P",
           "curl -s --data-binary @$P http://192.168.4.1/rb >/dev/null 2>&1",
           "if [ $R -ne 0 ]; then cmd package install -r -g -S $S < $L >> $P 2>&1; echo CMDRC=$? >> $P; chmod 644 $P; curl -s --data-binary @$P http://192.168.4.1/rb >/dev/null 2>&1; fi",
-          "echo INSTALLED=$(pm path dev.vulcanlauncher 2>/dev/null | head -1) >> $P; chmod 644 $P",
-          "am start -n dev.vulcanlauncher/dev.vulcanlauncher.MainActivity >> $P 2>&1; echo AMRC=$? >> $P; chmod 644 $P",
-          "curl -s --data-binary @$P http://192.168.4.1/rb >/dev/null 2>&1",
-          "echo -n u:r:adbd:s0>/proc/self/attr/current;setprop service.adb.tcp.port 5555",
-          "echo -n u:r:usbd:s0>/proc/self/attr/current;setprop ctl.restart adbd; sleep 1"
+          "echo INSTALLED=$(pm path {launcher_pkg} 2>/dev/null | head -1) >> $P; chmod 644 $P",{extra_portal_lines}{launch_and_adb_lines}
         ];'''
         rtext, n = re.subn(r"var rcLines = \[.*?\];", new_rc, rtext, count=1,
                            flags=re.S)
         if n != 1:
             sys.exit("rcLines block not found in 7_3_0_WIP/root_adb.js")
-        print("fw73: rc.sh flips forbid_installapk, installs (pm + cmd -S fallback) and opens the launcher")
+        print(f"fw73: rc.sh flips forbid_installapk, installs and opens {launcher_pkg}/{launcher_activity}")
     else:
         # No --apk/--apk-path: the launcher partition stays unwritten, so
         # keep the original 7_3_0_WIP rcLines instead of fetching a launcher
@@ -487,20 +543,21 @@ def main() -> None:
     ap.add_argument("--target", default=DEFAULT_TARGET,
                     help=f"ESP-IDF target chip (default: {DEFAULT_TARGET})")
     ap.add_argument("--apk", action="store_true",
-                    help="bundle the Vulcan launcher (verified download) and "
-                         "flash it to 0x300000; combined with --fw73 it uses "
-                         "the 7_3_0_WIP web staging and enables the launcher "
-                         "install step, otherwise the with-apk DEX variant")
+                    help="bundle the launcher APK (default: payloads/portal-console.apk) "
+                         "and flash it to 0x300000")
     ap.add_argument("--apk-path", default=None,
-                    help="use this local APK instead of downloading (still "
-                         "sha256-verified, implies --apk)")
+                    help="use a custom local APK (<= 1 MiB, implies --apk)")
+    ap.add_argument("--launcher-pkg", default=DEFAULT_LAUNCHER_PKG,
+                    help=f"launcher package name to launch in rc.sh (default: {DEFAULT_LAUNCHER_PKG})")
+    ap.add_argument("--launcher-activity", default=DEFAULT_LAUNCHER_ACTIVITY,
+                    help=f"launcher activity to launch in rc.sh (default: {DEFAULT_LAUNCHER_ACTIVITY})")
     ap.add_argument("--fw73", action="store_true",
                     help="build the Portal FW 7.3.0 web variant from "
-                         "7_3_0_WIP/ instead of the default FW 5.1.0/6.x www/ "
-                         "(combine with --apk/--apk-path to flash and install "
-                         "the Vulcan launcher)")
+                         "7_3_0_WIP/ instead of the default FW 5.1.0/6.x www/")
     ap.add_argument("--port", default=None, help="serial port to flash (e.g. COM3)")
     ap.add_argument("--no-flash", action="store_true", help="build only")
+    ap.add_argument("--export", nargs="?", const=str(PROJ / "firmware-export"), default=None,
+                    help="export merged 4MB .bin and split parts/ (default: firmware-export)")
     ap.add_argument("--adbkey", default=None,
                     help="adb public key for the variant DEX payload "
                          "(default: ~/.android/adbkey.pub)")
@@ -512,10 +569,10 @@ def main() -> None:
     run([sys.executable, HERE / "make_certs.py"])
 
     # 2./3. Web content. With --apk/--apk-path, verify the APK up front so a
-    # bad download fails before any build work. --fw73 selects the 7_3_0_WIP
+    # bad file fails before any build work. --fw73 selects the 7_3_0_WIP
     # staging whether or not the APK is bundled; when --apk is present the
     # staged rc.sh fetches /launcher.apk from this ESP32 and step 6 writes the
-    # APK to 0x300000.
+    # padded 1 MiB APK partition to 0x300000.
     apk = None
     web_cmd = [sys.executable, HERE / "make_web_content.py"]
     if args.adbkey:
@@ -523,7 +580,11 @@ def main() -> None:
     if args.fw73:
         if args.apk or args.apk_path:
             apk = get_apk(args.apk_path)
-        variant = stage_fw73_variant(with_apk=apk is not None)
+        variant = stage_fw73_variant(
+            with_apk=apk is not None,
+            launcher_pkg=args.launcher_pkg,
+            launcher_activity=args.launcher_activity,
+        )
         run(web_cmd + ["--www", str(variant)])
     elif args.apk or args.apk_path:
         apk = get_apk(args.apk_path)
@@ -553,6 +614,9 @@ def main() -> None:
                  "-DPYTHON_DEPS_CHECKED=1"], env=idf.env)
         run(["cmake", "--build", BUILD_DIR], env=idf.env)
 
+    if args.export:
+        export_firmware_bundle(Path(args.export), args.target, apk)
+
     if args.no_flash:
         suffix = ""
         if args.fw73:
@@ -574,14 +638,15 @@ def main() -> None:
         run(idf.idf_py_cmd + ["-C", PROJ, "-p", port, "flash"], env=idf.env)
     else:
         run([idf.python_exe, "-m", "esptool", "--chip", args.target,
-             "-p", port, "-b", "460800", "write-flash", "@flash_args"],
+             "-p", port, "-b", "460800", "write_flash", "@flash_args"],
             env=idf.env, cwd=BUILD_DIR)
 
-    # 6. Launcher APK into its own partition (already verified in step 2).
+    # 6. Launcher APK into its own 1 MiB partition (0xFF-padded to wipe stale data).
     if apk is not None:
+        padded_apk = build_padded_apk_partition(apk)
         run([idf.python_exe, "-m", "esptool", "--chip", args.target,
-             "-p", port, "-b", "460800", "write-flash",
-             hex(APK_PARTITION_OFFSET), apk],
+             "-p", port, "-b", "460800", "write_flash",
+             hex(APK_PARTITION_OFFSET), padded_apk],
             env=idf.env)
 
     print("\ndone. Join the 'PSPortalJailbreak' WiFi network from the Portal "

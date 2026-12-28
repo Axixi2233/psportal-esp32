@@ -59,6 +59,8 @@ SANS = [
     "connectivitycheck.gstatic.com",
     "www.google.com",
     "play.googleapis.com",
+    "connect.rom.miui.com",
+    "connectivitycheck.platform.hicloud.com",
 ]
 
 # Chromium 85+ (including the PS Portal's Chromium 109 WebView) enforces the

@@ -1,123 +1,156 @@
-# PlayStation Portal Temporary Root (ESP32-WROOM-32)
+# PS Portal ESP32 引导固件 (`psportal-esp32`)
 
-Standalone ESP32-WROOM-32 (and ESP32-C3) firmware that achieves **temporary (RAM-only) root** and wireless ADB on the PlayStation Portal over an isolated WiFi AP (`PSPortalJailbreak`, `192.168.4.1`) with local DNS, SNTP, HTTP/HTTPS, and an optional flash partition for a launcher APK. Rebooting the Portal returns it to stock.
+适用于 **PlayStation Portal（≤ 7.x / Android 13）** 的独立 ESP32（默认 **ESP32-S3**，同时支持 ESP32-WROOM-32 / ESP32-C3）引导与控制台自动部署固件。
 
-## Firmware Compatibility
+本项目 Fork 自 [milh0usec/psportal-6.0.0-root](https://github.com/milh0usec/psportal-6.0.0-root)（源自 [Sy1ens/qLiteOut](https://codeberg.org/Sy1ens/qLiteOut)），保留上游完整提交历史，并针对国内网络环境与 **[PS Portal 控制台 (`psportal-console`)](https://github.com/Axixi2233/psportal-console)** 做了深度适配与开箱整合。
 
-- **5.1.0:** Verified working with the default `www/` chain (original signature fast path preserved). Build with `--port` or `--apk`.
-- **6.0.0:** Verified working with the **7.3.0 chain** (`--fw73 --apk`): temporary root, wireless ADB, and automatic Vulcan launcher install/open. Validated on-device on 2026-12-25 — see `7_3_0_WIP/VALIDATION_6_0_0.md`. The default 5.1.0 `--apk` chain did **not** root the tested 6.0.0 Portal.
-- **Other 6.x:** Unverified. Try `--fw73 --apk` (the 6.0.0 fixes live in that staging path).
-- **7.3.0:** Build with `--fw73` (web variant staged from the `7_3_0_WIP/` folder; add `--apk` to bundle and auto-install/open the Vulcan launcher). The default `www/` chain is 5.1.0 and does not root 7.3.0.
-- **Higher firmware:** May require new exploration work.
+> **English Summary:** Standalone ESP32-S3 / ESP32 / ESP32-C3 boot firmware for PlayStation Portal (FW ≤ 7.x, Android 13). Built on `milh0usec/psportal-6.0.0-root` and `Sy1ens/qLiteOut`, adding bundled [psportal-console](https://github.com/Axixi2233/psportal-console) auto-install & loopback wireless ADB authorization, domestic Captive Portal probe support, signed-out PSN login route handling in `main/http_server.c`, and `--export` for one-click 4 MB merged firmware images. **Not compatible with PS Portal 8.0.0 (Android 15).**
 
-When building for a tester, pass `--adbkey <tester-adbkey.pub>` (or have the
-tester build/flash locally) so the tester's host ADB key is the one injected
-into `/data/misc/adb/adb_keys`.
+---
 
-## Hardware & Prerequisites
+## 核心定制亮点（相对上游的新增能力）
 
-- **Board:** ESP32-WROOM-32 dev board with 4 MB flash (DIO) + data USB cable (also supports `--target esp32c3`)
-- **Host:** [ESP-IDF v6.1](https://docs.espressif.com/projects/esp-idf/en/v6.1/esp32/get-started/) (or PlatformIO's bundled ESP-IDF), Python 3, OpenSSL (Git for Windows includes it), and `~/.android/adbkey.pub` (created by `adb start-server`, or pass `--adbkey <path>`)
+1. **默认内置 Portal 控制台自动部署**：
+   - 默认内置开源的 [psportal-console](https://github.com/Axixi2233/psportal-console)（`payloads/portal-console.apk`，包名 `cn.axi.psportal`，MIT 协议），不再强依赖外网下载第三方启动器；
+   - 引导脚本（`rc.sh`）自动完成安装、拉起、授予持久化系统权限（`WRITE_SECURE_SETTINGS`、`WRITE_SETTINGS`、`GET_USAGE_STATS`），并通过 `logcat` 捕获控制台本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`，开箱即用真实进程强杀与卸载；
+   - 烧录与导出时自动将 `0x300000`–`0x400000`（1 MiB）启动器分区尾部用 `0xFF` 补齐，避免残留旧大体积 APK 数据干扰 `apk_store.c` 反向扫描。
+2. **兼容国内 Wi-Fi 联网校验节点（Captive Portal）**：
+   - 在 `tools/make_certs.py`（`SANS`）和 `main/http_server.c`（`PROBE_HOSTS`）加入 `connect.rom.miui.com` 与 `connectivitycheck.platform.hicloud.com`；
+   - 在 Portal 控制台开启「联网校验: 国内」免代理上网后，日后冷重启切回 ESP32 热点依然能顺利通过 `204` 联网探测。
+3. **兼容未登录 PSN 的 7.x 机器**：
+   - 在 ESP32 固件端 `main/http_server.c` 同步支持 `ca.account.sony.com/api/authz/v3/oauth/authorize` 引导路由与内嵌静态资源（与上游 PR #2 的 Python 测试服一致）；
+   - 即使机器未登录 PSN 且被官方提示“需升级至 8.0.0 才能登录”，也能直接从 PSN 登录页触发引导。
+4. **一键导出 4 MB 单文件成品固件（`--export`）**：
+   - 新增 `--export` 参数，自动按目标芯片引导地址（ESP32-S3 / C3 为 `0x0`，ESP32 为 `0x1000`）合并 `bootloader`、`partition-table`、`app` 和 `launcher APK` 为单个 4 MB 镜像，方便他人免 ESP-IDF 直接网页刷写。
 
-## Build & Flash
+---
+
+## 系统兼容性与重要边界
+
+| PS Portal 系统版本 | 兼容状态 | 说明 |
+| --- | --- | --- |
+| **5.1.0** | 支持 | 使用默认 `www/` 链（不加 `--fw73`） |
+| **6.0.0 / 7.x（Android 13）** | **推荐支持** | 使用 `--fw73 --apk` 链；已实测自动引导、部署 Portal 控制台与开启无线 ADB |
+| **8.0.0（Android 15）** | **暂不支持** | 8.0.0 升级至 Android 15 后系统不再信任原有引导证书链，**切勿升级** |
+
+> **休眠 vs 冷重启说明**
+> - **日常短按电源键休眠 / 待机**：所有已装应用、Portal 控制台、`音量+ + 音量-` 全局快捷键与无线 ADB 持续有效，无需再次连接开发板或电脑。
+> - **彻底关机 / 冷重启**：由于内存放行标记会重置，重启后需重新连一次 ESP32 热点触发引导；打开 Portal 控制台后会自动恢复无障碍热键、息屏时长与无线 ADB。
+> - **国内 Wi-Fi 联网校验设置**：保存在系统 `Settings.Global` 中，冷重启后即便暂未重新引导也会持续生效。
+
+---
+
+## 成品下载与关联生态
+
+包含**已编译好的 ESP32-S3 4 MB 单文件引导固件（内置 Portal 控制台）**，以及 PS Portal 适配版**遥光（PS 串流）**与**月光（PC 串流）**：
+
+- **夸克网盘**：https://pan.quark.cn/s/98175eaa323b
+- **百度网盘**：https://pan.baidu.com/s/1HD2SSlBt2tfgmnWGoEsKOA?pwd=axix （提取码：`axix`）
+- **配套控制台源码**：[Axixi2233/psportal-console](https://github.com/Axixi2233/psportal-console)
+
+---
+
+## 硬件准备与成品刷写（无需编译环境）
+
+- **推荐开发板**：ESP32-S3（4 MB Flash，DIO）+ 数据线（也支持 ESP32-WROOM-32 / ESP32-C3）
+
+如果你已获取合并好的 4 MB 单文件固件（如 `esp32s3-psportal-merged.bin`）：
+
+1. **网页免工具刷写（推荐）**：用 Chrome / Edge 打开 [esptool-js](https://espressif.github.io/esptool-js/)，连接开发板串口，将 `esp32s3-psportal-merged.bin` 写入偏移地址 **`0x0`** 即可。
+2. **命令行刷写**：
+   ```bash
+   esptool --chip esp32s3 -p COM9 -b 460800 write_flash --flash_mode dio --flash_freq 80m --flash_size 4MB 0x0 esp32s3-psportal-merged.bin
+   ```
+
+*(如使用分包文件，经典 ESP32-WROOM-32 的 `bootloader.bin` 地址为 `0x1000`，ESP32-S3 / ESP32-C3 为 `0x0`；`partition-table.bin` 为 `0x8000`，`esp32_psportal.bin` 为 `0x10000`，`portal-console.apk` 为 `0x300000`。)*
+
+---
+
+## 自行编译、烧录与导出
+
+适合需要**注入自己电脑的 `~/.android/adbkey.pub`**、**365 天证书续期**、**替换新版控制台 APK** 或 **适配 ESP32 / ESP32-C3** 的开发者。
+
+### 环境要求
+- [ESP-IDF v5.5+ / v6.1](https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/get-started/)
+- Python 3、OpenSSL（Windows 可直接使用 Git 自带 OpenSSL）
+- 本机 ADB 公钥 `~/.android/adbkey.pub`（运行一次 `adb start-server` 自动生成，或通过 `--adbkey` 指定）
+
+### 常用命令（在激活 ESP-IDF 的终端下执行）
 
 ```bash
-# PS Portal FW 6.0.0 or 7.3.0 + Vulcan launcher (validated on 6.0.0)
-# Flashes the ESP32 app and writes the APK to 0x300000; rc.sh downloads it
-# from http://192.168.4.1/launcher.apk, installs and opens it as root.
-python tools/build_and_flash.py --fw73 --apk --port <PORT>
+# 1. 编译并直接烧录至 ESP32-S3（PS Portal 6.0.0 / 7.x + 内置 Portal 控制台）
+python tools/build_and_flash.py --target esp32s3 --fw73 --apk --port COM9
 
-# Portal on FW 7.3.0 / 6.0.0 without bundling the launcher (ADB only)
-python tools/build_and_flash.py --fw73 --port <PORT>
+# 2. 仅编译并导出 4 MB 单文件合集固件（输出到 firmware-export/）
+python tools/build_and_flash.py --target esp32s3 --fw73 --apk --no-flash --export
 
-# Portal on FW 5.1.0: default www/ chain
-python tools/build_and_flash.py --port <PORT>
-python tools/build_and_flash.py --apk --port <PORT>   # + Vulcan (0x300000)
+# 3. 为他人编译时指定对方电脑的 adbkey.pub
+python tools/build_and_flash.py --target esp32s3 --fw73 --apk --adbkey path/to/adbkey.pub --no-flash --export
 
-# Build only (no board attached)
-python tools/build_and_flash.py --fw73 --apk --no-flash
+# 4. 替换为自定义启动器 APK（<= 1 MiB）
+python tools/build_and_flash.py --target esp32s3 --fw73 --apk-path path/to/custom.apk --launcher-pkg com.example.pkg --launcher-activity com.example.MainActivity --port COM9
+
+# 5. 编译其他芯片（如 ESP32-WROOM-32 或 ESP32-C3）
+python tools/build_and_flash.py --target esp32 --fw73 --apk --port COM9
+python tools/build_and_flash.py --target esp32c3 --fw73 --apk --port COM9
 ```
 
-`build_and_flash.py` performs:
-1. `tools/make_certs.py` — fetches the mitmproxy v12.3.1 intermediate chain into `.cache/` (SHA-256 verified, never committed; pass `--chain <path>` for offline builds) and mints a fresh 365-day P-256 leaf (backdated 2 days) into `certs/`.
-2. `tools/make_web_content.py` — embeds `www/` (or the staged `--apk`/`--fw73` variant), `payloads/info.json.jwt`, and `certs/` into `main/generated/web_content.{c,h}`, injecting your local `~/.android/adbkey.pub` at build time and content-hash cache-busters into `index.html`.
-   The `--fw73` staging copies `7_3_0_WIP/` and patches `root_adb.js` to write `rc.sh` (flip `ro.vendor.disable.forbid_installapk`, download/install/start Vulcan, re-arm ADB) and to run it in the `u:r:shell:s0` SELinux context before calling `pm`/`am`.
-   Always build through `build_and_flash.py` (not bare `idf.py build`) so the embedded assets are regenerated for the variant you intend to flash.
-3. `idf.py build` and `idf.py flash` (plus `esptool write_flash 0x300000` when `--apk` is passed).
+> 始终通过 `tools/build_and_flash.py` 构建，不要直接运行裸 `idf.py build`，以确保证书（`certs/`）与嵌入式网页资源（`main/generated/web_content.{c,h}`）按当前目标变体同步生成。
 
-### Flashing Prebuilt Binaries (ESP32-WROOM-32)
+---
 
-| Address | File |
-|---|---|
-| `0x1000` *(ESP32-C3: `0x0`)* | `bootloader.bin` |
-| `0x8000` | `partition-table.bin` |
-| `0x10000` | `esp32_psportal.bin` |
-| `0x300000` *(optional)* | `vulcan-launcher.apk` |
+## 上手使用步骤（PS Portal 6.0.0 / 7.x）
 
-## Usage
+1. 给烧录好固件的 ESP32-S3 通电，等待出现开放 Wi-Fi 热点 **`PSPortalJailbreak`**（`192.168.4.1`）。
+2. 让 PS Portal 连接 **`PSPortalJailbreak`**（无需外网）：
+   - **已登录 PSN 的机器**：进入 **设置 → 系统 → 系统软件更新 → 查看详细信息**；
+   - **未登录 PSN 的机器**：在 **PSN 登录页** 直接触发即可。
+3. 页面加载完成后点击触发按钮，等待约 30–40 秒，引导脚本会自动安装并打开 **Portal 控制台**，同时启动无线 ADB（TCP `5555`）。
+4. 切回家庭 Wi-Fi，打开 **Portal 控制台**：
+   - 确认顶部绿标显示 `无线ADB <IP>:<端口> • 已就绪`；
+   - 点击 **`联网校验: 默认`** 切换为 **`联网校验: 国内`**（重连 Wi-Fi 生效，重启持久保留）；
+   - 按习惯设置息屏时长（如 `5分钟`）；
+   - 如需电脑无线调试，执行 `adb connect <PORTAL_IP>:5555` 即可。
 
-### PS Portal 6.0.0 / 7.3.0 (`--fw73 --apk`)
+*(如冷启动偶发未触发成功，重启 PS Portal 后重试即可；日常使用请以短按电源键休眠代替彻底关机。)*
 
-1. Power the ESP32 and join the Portal to WiFi network **`PSPortalJailbreak`** (open, no internet).
-2. On the Portal, open **Settings → System → Software Update → View details**.
-   If the Portal is in initial setup / requires internet just to open the details page, connect it to an internet WiFi to open the page, then switch back to `PSPortalJailbreak` and reload the page so the exploit page and its hashed JS are fetched from the ESP32 (watch the ESP32 serial log for `GET www.playstation.com/...system-software/` and `root_adb.js`).
-3. Tap **Jailbreak** once. The page may stay or freeze on "Jailbreaking" — with the Vulcan auto-start the `rc.sh` brings Vulcan to the foreground while the Qmaster WebView is backgrounded, so "Done" is normally never painted. After ~35 s `rc.sh` installs and opens the **Vulcan launcher**, and ADB starts on TCP/5555. The `rc.sh` waits up to 15 s for the `package` service and retries `pm install` up to 3× before falling back to `cmd package install -S`.
-4. Check the ESP32 serial log for `raw.verdict SHELL_OK`, `GET 192.168.4.1/launcher.apk`, and the `/rb` exfil (`FORBID=1`, `DLRC=0`, `Success`, `PMRC=0`, `AMRC=0`). Status page: `http://192.168.4.1/`.
-5. Connect from a host on the same AP to the **Portal's IP** (shown on the page `{{CLIENT}}` and in the ESP32 DHCP log; the PC itself consumes one address, so it is often `.4`):
-   ```bash
-   adb connect <PORTAL_IP>:5555
-   ```
-6. On Portal hardware the **Share** button triggers the Android HOME intent; the **PS/Home** button is handled by Sony's qmaster UI. To make Share return to Vulcan, set it as the HOME role (persists across reboots):
-   ```bash
-   adb shell cmd role add-role-holder android.app.role.HOME dev.vulcanlauncher
-   ```
-   (`cmd package set-home-activity ...` alone did not stick on 6.0.0.)
+---
 
-### PS Portal 5.1.0 (default `www/` chain)
+## 补充说明：日版 5GHz Wi-Fi 信道限制
 
-1. Power the ESP32 and join WiFi network **`PSPortalJailbreak`** (open, no internet).
-2. Open **Settings → System → Software Update**, then tap **View details**.
-3. Wait for the page to complete. Status page: `http://192.168.4.1/`.
-4. Connect from a host on the same AP:
-   ```bash
-   adb connect <PORTAL_IP>:5555
-   ```
+- 日版 PS Portal（区域标识 `JPN`）硬件本身支持国内 5GHz 高频段，但系统 Wi-Fi 国家码策略默认锁定 `JP`（偏重 36–48 与 DFS 信道），常搜不到国内路由器默认的 149–165 信道。
+- 日常无风险方案是通过副路由单独开设 44 / 48 信道 5GHz 专网；若进行底层区域码（`/mnt/vendor/persist/.sn.bin`）研究性调整，**操作前务必完整备份原机 `.sn.bin`**，并在官方系统升级前先恢复原区域标识。
 
-### Notes
+---
 
-- Root, ADB, and `ro.vendor.disable.forbid_installapk=1` are **RAM-only** and revert on reboot. Installed APKs (Vulcan, Chiaki, etc.) and the Vulcan HOME role persist in `/data`.
-- Retrying the exploit multiple times in the same boot degrades the GPU/driver state (`T1_INJECT_FAIL`); reboot the Portal before trying again.
-- Cold-boot reliability in validation: 2/3 success (~67%). The failure mode is the native stage not landing (`raw.root.markers s2=1`, no `/launcher.apk`, no ADB) — reboot the Portal and retry. The `rc.sh` wait/retry only helps once the root child runs.
-- The default 5.1.0 chain (`www/`) does not root 6.0.0/7.3.0; use `--fw73 --apk` for those.
+## 可选菜单配置（`idf.py menuconfig`）
 
-## Configuration
+进入 `PS Portal Jailbreak device` 菜单可调整热点参数：
 
-Run `idf.py menuconfig` → *PS Portal Jailbreak device*:
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PSPP_AP_SSID` | `PSPortalJailbreak` | SoftAP 热点名称 |
+| `PSPP_AP_PASSWORD` | *（留空 = 开放热点）* | 填写 8–63 位字符可启用 WPA2-PSK |
+| `PSPP_AP_CHANNEL` | `1` | 2.4 GHz 信道 |
+| `PSPP_MAX_CLIENTS` | `4` | 最大同时连接设备数 |
+| `PSPP_TX_POWER_QDBM` | `60`（15.0 dBm） | 发射功率（ESP32-C3 SuperMini 建议调至 `34` / 8.5 dBm） |
 
-| Option | Default | Notes |
-|---|---|---|
-| `PSPP_AP_SSID` | `PSPortalJailbreak` | SoftAP SSID |
-| `PSPP_AP_PASSWORD` | *(empty = open)* | 8–63 chars enables WPA2-PSK |
-| `PSPP_AP_CHANNEL` | `1` | 2.4 GHz channel |
-| `PSPP_MAX_CLIENTS` | `4` | Max concurrent stations |
-| `PSPP_TX_POWER_QDBM` | `60` (15.0 dBm) | Balanced for ESP32-WROOM-32 (use `34` / 8.5 dBm on ESP32-C3 SuperMini) |
+---
 
-## Layout
+## 仓库目录结构
 
-- `main/` — SoftAP (`wifi_ap.c`), DNS responder (`dns_server.c`), SNTP responder (`ntp_server.c`), HTTP/HTTPS server (`http_server.c`), APK flash-partition reader (`apk_store.c`).
-- `tools/` — certificate generator (`make_certs.py`), asset embedder (`make_web_content.py`), build/flash driver (`build_and_flash.py`).
-- `www/` — static web assets and prebuilt payloads (`__ADB_PUB_KEY__` injected at build time).
-- `7_3_0_WIP/` — 7.3.0 / 6.0.0 exploit chain (payload DEX, `myroot` stage2 source/binaries, validation notes in `VALIDATION_6_0_0.md`).
-- `payloads/` — update manifest JWT.
+- `main/` — ESP32 固件源码：SoftAP（`wifi_ap.c`）、DNS（`dns_server.c`）、SNTP（`ntp_server.c`）、HTTP/HTTPS 引导与登录路由（`http_server.c`）、Flash APK 分区读取（`apk_store.c`）。
+- `tools/` — 本地证书签发（`make_certs.py`）、资源打包（`make_web_content.py`）、一体化构建/烧录/导出脚本（`build_and_flash.py`）。
+- `payloads/` — 更新清单 JWT 与默认内置的 `portal-console.apk`（MIT 开源）。
+- `www/` — 5.1.0 静态网页与载荷资源。
+- `7_3_0_WIP/` — 6.0.0 / 7.3.0 引导链源码与实测验证记录（见 [`7_3_0_WIP/VALIDATION_6_0_0.md`](7_3_0_WIP/VALIDATION_6_0_0.md)）。
 
-## Validation
+---
 
-The 6.0.0 on-device validation (automatic root + ADB + Vulcan install/open, logs and root causes) is documented in [`7_3_0_WIP/VALIDATION_6_0_0.md`](7_3_0_WIP/VALIDATION_6_0_0.md). Raw logs collected during the session were stored locally under `build/validation/` (gitignored).
+## 风险提示与致谢（Credits）
 
-## Credits
-
-This repository is a derivative of the original work below; the original git history is preserved.
-
-- **qLiteOut** by **Sy1ens** (https://codeberg.org/Sy1ens/qLiteOut) — original standalone ESP32 firmware, 5.1.0 chain, and the `7_3_0_WIP/` base from which this repository is derived.
-- **Redmoneydash** — temporary root proof-of-concept on PS Portal firmware 7.3.0, which forms the basis of the `7_3_0_WIP/` chain.
-- The PS Portal 6.0.0 validation and fixes documented here (SELinux u8/`strb`, `rc.sh` in `u:r:shell:s0`, `/data/local/tmp/l.apk`, package-service wait/retry, slim post-exploit diagnostics, cold-boot tests, Vulcan/Chiaki checks) build on that original work.
+- 本项目仅供个人设备学习研究与技术交流使用，与 Sony Interactive Entertainment 无任何关联，使用风险由使用者自行承担。
+- 完整保留上游仓库提交记录，诚挚致谢原作者与社区贡献者：
+  - **[milh0usec/psportal-6.0.0-root](https://github.com/milh0usec/psportal-6.0.0-root)** — 本仓库的直接上游（6.0.0/7.3.0 链验证、SELinux / `rc.sh` 加固与 PR #2 登录页路由）。
+  - **[Sy1ens/qLiteOut](https://codeberg.org/Sy1ens/qLiteOut)** — 原始独立 ESP32 固件架构、5.1.0 链与 `7_3_0_WIP/` 基础。
+  - **Redmoneydash** — PS Portal 7.3.0 临时引导 PoC 原作者。

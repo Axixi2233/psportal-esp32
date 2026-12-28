@@ -5,7 +5,10 @@
  *   1. dwc.dl.playstation.net — /info.json returns the bundled update JWT
  *      (200); all other paths return 403 so firmware packages cannot download.
  *   2. telemetry-web.api.playstation.com — returns 200 {"status":"OK"}.
- *   3. ca.account.sony.com — returns 400 invalid_grant.
+ *   3. ca.account.sony.com — GET/HEAD on /api/authz/v3/oauth/authorize (and
+ *      embedded page assets / report beacons) serves the exploit page so a
+ *      signed-out Portal blocked by Sony's update gate can still launch it;
+ *      all other paths (e.g. token refresh) return 400 invalid_grant.
  *   4. Connectivity probe hosts (and /generate_204, /gen_204) — 204.
  *   5. /launcher.apk — serves the optional launcher flash partition (or 404).
  *   6. Host == device IP — plain-text status page at http://192.168.4.1/.
@@ -44,6 +47,8 @@ static const char *const PROBE_HOSTS[] = {
     "connectivitycheck.android.com",
     "connectivitycheck.gstatic.cn",
     "clients3.google.com",
+    "connect.rom.miui.com",
+    "connectivitycheck.platform.hicloud.com",
 };
 
 /* Unknown static asset extensions return 404 rather than index.html. */
@@ -211,8 +216,28 @@ static const char SSO_REFUSED[] =
     "token\",\"error_code\":4159,\"error_uri\":\"https://auth.api."
     "sonyentertainmentnetwork.com/openapi/docs\"}";
 
-static esp_err_t handle_sso_host(httpd_req_t *req)
+static esp_err_t handle_page_host(httpd_req_t *req, const char *path);
+
+static bool is_embedded_web_file(const char *path)
 {
+    for (size_t i = 0; i < web_files_count; i++) {
+        if (strcmp(web_files[i].path, path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t handle_sso_host(httpd_req_t *req, const char *path)
+{
+    if (in_set(CHEAP_PATHS, sizeof(CHEAP_PATHS) / sizeof(CHEAP_PATHS[0]), path)) {
+        return handle_page_host(req, path);
+    }
+    if ((req->method == HTTP_GET || req->method == HTTP_HEAD)
+            && (starts_with(path, "/api/authz/v3/oauth/authorize")
+                || is_embedded_web_file(path))) {
+        return handle_page_host(req, path);
+    }
     drain_request_body(req);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -450,7 +475,7 @@ static esp_err_t dispatch(httpd_req_t *req)
     }
 
     if (strcmp(host, PSPP_HOST_SSO) == 0) {
-        return handle_sso_host(req);
+        return handle_sso_host(req, path);
     }
 
     if (in_set(PROBE_HOSTS, sizeof(PROBE_HOSTS) / sizeof(PROBE_HOSTS[0]), host)) {
