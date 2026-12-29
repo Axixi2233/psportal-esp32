@@ -40,9 +40,11 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -233,10 +235,15 @@ def build_padded_apk_partition(apk: Path) -> Path:
     return out
 
 
-def export_firmware_bundle(export_dir: Path, target: str, apk: Path | None) -> None:
+def export_firmware_bundle(
+    export_dir: Path,
+    target: str,
+    apk: Path | None,
+    fw_suffix: str = "",
+) -> None:
     """Export both a single merged 4MB .bin (flash at 0x0) and split parts/."""
     export_dir.mkdir(parents=True, exist_ok=True)
-    parts_dir = export_dir / "parts"
+    parts_dir = export_dir / (f"parts{fw_suffix}" if fw_suffix else "parts")
     parts_dir.mkdir(parents=True, exist_ok=True)
 
     boot_path = BUILD_DIR / "bootloader" / "bootloader.bin"
@@ -254,8 +261,7 @@ def export_firmware_bundle(export_dir: Path, target: str, apk: Path | None) -> N
     boot = boot_path.read_bytes()
     part = part_path.read_bytes()
     app = app_path.read_bytes()
-    boot_offset = 0x1000 if target == "esp32" else 0x0
-    merged[boot_offset:boot_offset + len(boot)] = boot
+    merged[0x0:len(boot)] = boot
     merged[0x8000:0x8000 + len(part)] = part
     merged[0x10000:0x10000 + len(app)] = app
     if apk is not None:
@@ -263,15 +269,84 @@ def export_firmware_bundle(export_dir: Path, target: str, apk: Path | None) -> N
         merged[APK_PARTITION_OFFSET:APK_PARTITION_OFFSET + len(apk_bytes)] = apk_bytes
         shutil.copyfile(apk, parts_dir / apk.name)
 
-    merged_path = export_dir / f"{target}-psportal-merged.bin"
+    merged_path = export_dir / f"{target}-psportal{fw_suffix}-merged.bin"
     merged_path.write_bytes(merged)
     print(f"exported merged firmware: {merged_path} ({len(merged)} bytes, "
           f"sha256={sha256_file(merged_path)})")
 
 
-def stage_apk_variant() -> tuple[Path, int]:
-    """Stage build/www_variant using prebuilt www/root_adb_payload_apk.js;
-    return (staged dir, dex size)."""
+def _patch_fw51_dex_for_launcher(
+    dex_bytes: bytes,
+    launcher_pkg: str,
+    launcher_activity: str,
+) -> bytes:
+    """In-place patch the 1024-byte fill-array-data-payload shell slice inside the
+    FW 5.1.0 RootAdb DEX (keeping exact file length and offsets intact, then
+    recomputing DEX SHA-1 and Adler32 checksums)."""
+    marker = b"\x00\x03\x01\x00\x00\x04\x00\x00"
+    needle = b"am start -n dev.vulcanlauncher/dev.vulcanlauncher.MainActivity"
+    hit = dex_bytes.find(needle)
+    if hit < 0:
+        sys.exit("expected launcher command not found in www/root_adb_payload_apk.js DEX")
+    hdr = dex_bytes.rfind(marker, 0, hit)
+    if hdr < 0:
+        sys.exit("fill-array-data header not found before launcher command in FW 5.1.0 DEX")
+    chunk_start = hdr + len(marker)
+    chunk_end = chunk_start + 1024
+    orig_chunk = dex_bytes[chunk_start:chunk_end]
+    suffix = "chmod 0644 $QD/root_launch_o"
+    if not orig_chunk.endswith(suffix.encode("ascii")):
+        sys.exit("unexpected FW 5.1.0 DEX shell chunk tail; refusing to patch")
+
+    if launcher_pkg == "cn.axi.psportal":
+        prefix = (
+            ";}>/data/local/tmp/root_adb.log 2>&1;"
+            "chmod 644 /data/local/tmp/root_adb.log 2>/dev/null;"
+            "P=cn.axi.psportal;A=$P/.PortalLauncherActivity;"
+            "L=/data/local/tmp/l.apk;K=/data/misc/adb/adb_keys;Q=PORTAL_ADB_PUBKEY=;"
+            "rm -f $L;curl -s -o $L http://192.168.4.1/launcher.apk"
+            "||wget -q -O $L http://192.168.4.1/launcher.apk;"
+            "[ -s $L ]&&pm install -r -g $L>>/data/local/tmp/root_adb.log 2>&1;"
+            "pm grant $P android.permission.WRITE_SECURE_SETTINGS;"
+            "appops set $P WRITE_SETTINGS allow;appops set $P GET_USAGE_STATS allow;"
+            "am start -n $A;"
+            "PUB=;i=0;while [ -z \"$PUB\" ]&&[ $i -lt 8 ];do "
+            "PUB=$(logcat -d -s PortalConsole:I|grep $Q|tail -n 1|sed s/.*$Q//);"
+            "[ -n \"$PUB\" ]||sleep 1;i=$((i+1));done;"
+            "if [ -n \"$PUB\" ]&&! grep -qF portal@local $K 2>/dev/null;then "
+            "echo \"$PUB\">>$K;chmod 640 $K;"
+            "sh -c \"echo -n u:r:usbd:s0>/proc/self/attr/current;exec setprop ctl.restart adbd\";fi;"
+            "if [ \"$(getprop ro.vendor.disable.forbid_installapk)\" = 1 ];then "
+            "am start -n $A;echo OK>$QD/root_launch_ok;"
+        )
+    else:
+        comp = f"{launcher_pkg}/{launcher_activity}"
+        replaced = orig_chunk[:-len(suffix)].decode("ascii").replace(
+            "dev.vulcanlauncher/dev.vulcanlauncher.MainActivity", comp
+        )
+        prefix = replaced
+
+    pad = 1024 - len(prefix) - len(suffix)
+    if pad < 0:
+        sys.exit(f"FW 5.1.0 DEX shell patch overflow by {-pad} bytes")
+    new_chunk = (prefix + (" " * pad) + suffix).encode("ascii")
+    assert len(new_chunk) == 1024
+
+    patched = bytearray(dex_bytes)
+    patched[chunk_start:chunk_end] = new_chunk
+    sha1 = hashlib.sha1(patched[32:]).digest()
+    patched[12:32] = sha1
+    adler = zlib.adler32(patched[12:]) & 0xFFFFFFFF
+    struct.pack_into("<I", patched, 8, adler)
+    return bytes(patched)
+
+
+def stage_apk_variant(
+    launcher_pkg: str = DEFAULT_LAUNCHER_PKG,
+    launcher_activity: str = DEFAULT_LAUNCHER_ACTIVITY,
+) -> tuple[Path, int]:
+    """Stage build/www_variant using prebuilt www/root_adb_payload_apk.js
+    (patched in-place for Portal Console or custom launcher); return (staged dir, dex size)."""
     variant = BUILD_DIR / "www_variant"
     variant.mkdir(parents=True, exist_ok=True)
 
@@ -280,12 +355,21 @@ def stage_apk_variant() -> tuple[Path, int]:
         sys.exit(f"missing prebuilt APK payload: {apk_payload}")
 
     payload_text = apk_payload.read_text(encoding="utf-8")
-    m = re.search(r"\((\d+)\s+bytes\s+uncompressed\)", payload_text)
+    m = re.search(r'dexGzipB64:\s*"([^"]*)"', payload_text)
     if not m:
-        sys.exit("could not parse dex size from www/root_adb_payload_apk.js")
-    dex_size = int(m.group(1))
+        sys.exit("dexGzipB64 not found in www/root_adb_payload_apk.js")
+    raw_dex = gzip.decompress(base64.b64decode(m.group(1)))
+    dex_size = len(raw_dex)
 
-    shutil.copyfile(apk_payload, variant / "root_adb_payload.js")
+    if launcher_pkg != "dev.vulcanlauncher":
+        patched_dex = _patch_fw51_dex_for_launcher(raw_dex, launcher_pkg, launcher_activity)
+        assert len(patched_dex) == dex_size
+        new_b64 = base64.b64encode(gzip.compress(patched_dex, compresslevel=9)).decode("ascii")
+        payload_text = payload_text[:m.start(1)] + new_b64 + payload_text[m.end(1):]
+        print(f"fw51: patched RootAdb DEX for {launcher_pkg}/{launcher_activity} "
+              f"(size={dex_size} B, checksums updated)")
+
+    (variant / "root_adb_payload.js").write_text(payload_text, encoding="utf-8")
     for name in ("index.html", "v8prim.js", "root_adb.js", "root_ui.js"):
         shutil.copyfile(REPO / "www" / name, variant / name)
 
@@ -296,7 +380,7 @@ def stage_apk_variant() -> tuple[Path, int]:
     if n != 1:
         sys.exit("ROOT_DEX_SIZE not found in www/root_adb.js")
     rjs.write_text(patched, encoding="utf-8")
-    print(f"staged {variant} (ROOT_DEX_SIZE -> {dex_size})")
+    print(f"staged {variant} (FW 5.1.0 DEX {dex_size} B)")
     return variant, dex_size
 
 
@@ -588,7 +672,10 @@ def main() -> None:
         run(web_cmd + ["--www", str(variant)])
     elif args.apk or args.apk_path:
         apk = get_apk(args.apk_path)
-        variant, _ = stage_apk_variant()
+        variant, _ = stage_apk_variant(
+            launcher_pkg=args.launcher_pkg,
+            launcher_activity=args.launcher_activity,
+        )
         run(web_cmd + ["--www", variant])
     else:
         run(web_cmd)
@@ -615,7 +702,12 @@ def main() -> None:
         run(["cmake", "--build", BUILD_DIR], env=idf.env)
 
     if args.export:
-        export_firmware_bundle(Path(args.export), args.target, apk)
+        export_firmware_bundle(
+            Path(args.export),
+            args.target,
+            apk,
+            fw_suffix="" if args.fw73 else "-fw51",
+        )
 
     if args.no_flash:
         suffix = ""

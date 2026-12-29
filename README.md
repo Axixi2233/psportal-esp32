@@ -10,9 +10,9 @@
 
 ## 核心定制亮点（相对上游的新增能力）
 
-1. **默认内置 Portal 控制台自动部署**：
-   - 默认内置开源的 [psportal-console](https://github.com/Axixi2233/psportal-console)（`payloads/portal-console.apk`，包名 `cn.axi.psportal`，MIT 协议），不再强依赖外网下载第三方启动器；
-   - 引导脚本（`rc.sh`）自动完成安装、拉起、授予持久化系统权限（`WRITE_SECURE_SETTINGS`、`WRITE_SETTINGS`、`GET_USAGE_STATS`），并通过 `logcat` 捕获控制台本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`，开箱即用真实进程强杀与卸载；
+1. **默认内置 Portal 控制台自动部署（支持 6.0.0 / 7.3.0 与 5.1.0 双链）**：
+   - 默认内置开源的 [psportal-console](https://github.com/Axixi2233/psportal-console)（`payloads/portal-console.apk`，当前 `v1.2.0`，包名 `cn.axi.psportal`，MIT 协议），不再强依赖外网下载第三方启动器；
+   - **6.0.0 / 7.3.0 链（`--fw73 --apk`）** 通过 `rc.sh`、**5.1.0 链（`--apk`）** 通过自动修补内置 RootAdb DEX（原地等长更新并重算校验和），均能自动完成安装、拉起、授予持久化系统权限（`WRITE_SECURE_SETTINGS`、`WRITE_SETTINGS`、`GET_USAGE_STATS`），并通过 `logcat` 捕获控制台本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`，开箱即用真实进程强杀、卸载与局域网扫码静默安装；
    - 烧录与导出时自动将 `0x300000`–`0x400000`（1 MiB）启动器分区尾部用 `0xFF` 补齐，避免残留旧大体积 APK 数据干扰 `apk_store.c` 反向扫描。
 2. **兼容国内 Wi-Fi 联网校验节点（Captive Portal）**：
    - 在 `tools/make_certs.py`（`SANS`）和 `main/http_server.c`（`PROBE_HOSTS`）加入 `connect.rom.miui.com` 与 `connectivitycheck.platform.hicloud.com`；
@@ -29,7 +29,7 @@
 
 | PS Portal 系统版本 | 兼容状态 | 说明 |
 | --- | --- | --- |
-| **5.1.0** | 支持 | 使用默认 `www/` 链（不加 `--fw73`） |
+| **5.1.0** | 支持（独立固件包） | 使用默认 `www/` 链（`--apk`，不加 `--fw73`），导出 `esp32s3-psportal-fw51-merged.bin`，同样自动部署 Portal 控制台与无线 ADB |
 | **6.0.0 / 7.3.0（建议 ≤ 7.3.0，Android 13）** | **推荐支持** | 使用 `--fw73 --apk` 链；已实测自动引导、部署 Portal 控制台与开启无线 ADB |
 | **7.3.2** | **待确认 / 已有失败反馈** | 社区已反馈在更新检测（`dwc.dl.playstation.net`）触发 TLS 46 证书拒绝，其余入口尚未证实可用，**建议停留在 ≤ 7.3.0** |
 | **8.0.0（Android 15）** | **暂不支持** | 8.0.0 升级至 Android 15 后系统不再信任原有引导证书链，**切勿升级** |
@@ -55,11 +55,14 @@
 
 - **推荐开发板**：ESP32-S3（4 MB Flash，DIO）+ 数据线（也支持 ESP32-WROOM-32 / ESP32-C3）
 
-如果你已获取合并好的 4 MB 单文件固件（如 `esp32s3-psportal-merged.bin`）：
+如果你已获取合并好的 4 MB 单文件固件：
+- **PS Portal 6.0.0 / 7.3.0**：选择 **`esp32s3-psportal-merged.bin`**
+- **PS Portal 5.1.0**：选择 **`esp32s3-psportal-fw51-merged.bin`**
 
-1. **网页免工具刷写（推荐）**：用 Chrome / Edge 打开 [esptool-js](https://espressif.github.io/esptool-js/)，连接开发板串口，将 `esp32s3-psportal-merged.bin` 写入偏移地址 **`0x0`** 即可。
+1. **网页免工具刷写（推荐）**：用 Chrome / Edge 打开 [esptool-js](https://espressif.github.io/esptool-js/)，连接开发板串口，将对应版本的合并 `.bin` 写入偏移地址 **`0x0`** 即可。
 2. **命令行刷写**：
    ```bash
+   # 6.0.0 / 7.3.0 固件（5.1.0 请替换为 esp32s3-psportal-fw51-merged.bin）
    esptool --chip esp32s3 -p COM9 -b 460800 write_flash --flash_mode dio --flash_freq 80m --flash_size 4MB 0x0 esp32s3-psportal-merged.bin
    ```
 
@@ -83,7 +86,10 @@
 python tools/build_and_flash.py --target esp32s3 --fw73 --apk --port COM9
 
 # 2. 仅编译并导出 4 MB 单文件合集固件（输出到 firmware-export/）
+# 6.0.0 / 7.3.0 -> firmware-export/esp32s3-psportal-merged.bin
 python tools/build_and_flash.py --target esp32s3 --fw73 --apk --no-flash --export
+# 5.1.0 专用 -> firmware-export/esp32s3-psportal-fw51-merged.bin
+python tools/build_and_flash.py --target esp32s3 --apk --no-flash --export
 
 # 3. 为他人编译时指定对方电脑的 adbkey.pub
 python tools/build_and_flash.py --target esp32s3 --fw73 --apk --adbkey path/to/adbkey.pub --no-flash --export
@@ -110,8 +116,8 @@ python tools/build_and_flash.py --target esp32c3 --fw73 --apk --port COM9
 3. 页面加载完成后点击触发按钮，等待约 30–40 秒，引导脚本会自动安装并打开 **Portal 控制台**，同时启动无线 ADB（TCP `5555`）。
 4. 切回家庭 Wi-Fi，打开 **Portal 控制台**：
    - 确认顶部绿标显示 `无线ADB <IP>:<端口> • 已就绪`；
-   - 点击 **`联网校验: 默认`** 切换为 **`联网校验: 国内`**（重连 Wi-Fi 生效，重启持久保留）；
-   - 按习惯设置息屏时长（如 `5分钟`）；
+   - 从屏幕右上角向左滑出快捷侧边栏（或点击右上角图标），将 **`联网校验`** 切换为 **`国内`**（重连 Wi-Fi 生效，重启持久保留），并按习惯设置 **`息屏时长`**（如 `5分钟`）；
+   - 点击主界面「全部应用」右侧 **`+ 安装应用`**，手机浏览器扫码即可无线静默安装遥光、月光等任意 APK；
    - 如需电脑无线调试，执行 `adb connect <PORTAL_IP>:5555` 即可。
 
 *(如冷启动偶发未触发成功，重启 PS Portal 后重试即可；日常使用请以短按电源键休眠代替彻底关机。)*
