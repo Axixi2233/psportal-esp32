@@ -11,7 +11,7 @@
 ## 核心定制亮点（相对上游的新增能力）
 
 1. **默认内置 Portal 控制台自动部署（支持 6.0.0 / 7.3.0 与 5.1.0 双链）**：
-   - 默认内置开源的 [psportal-console](https://github.com/Axixi2233/psportal-console)（`payloads/portal-console.apk`，当前 `v1.3.0`，内置 Wi-Fi 网络管理器，包名 `cn.axi.psportal`，MIT 协议），不再强依赖外网下载第三方启动器；
+   - 默认内置开源的 [psportal-console](https://github.com/Axixi2233/psportal-console)（`payloads/portal-console.apk`，当前 `v1.3.1`，内置 Wi-Fi 网络管理器与 USB-C 有线 ADB 切换，包名 `cn.axi.psportal`，MIT 协议），不再强依赖外网下载第三方启动器；
    - **6.0.0 / 7.3.0 链（`--fw73 --apk`）** 通过 `rc.sh`、**5.1.0 链（`--apk`）** 通过自动修补内置 RootAdb DEX（原地等长更新并重算校验和），均能自动完成安装、拉起、授予持久化系统权限（`WRITE_SECURE_SETTINGS`、`WRITE_SETTINGS`、`GET_USAGE_STATS`），并通过 `logcat` 捕获控制台本机回环公钥（`portal@local`）写入 `/data/misc/adb/adb_keys`，开箱即用真实进程强杀、卸载与局域网扫码静默安装；
    - 烧录与导出时自动将 `0x300000`–`0x400000`（1 MiB）启动器分区尾部用 `0xFF` 补齐，避免残留旧大体积 APK 数据干扰 `apk_store.c` 反向扫描。
 2. **兼容国内 Wi-Fi 联网校验节点（Captive Portal）**：
