@@ -131,18 +131,43 @@ static const char *method_name(int method)
     }
 }
 
-/* Client IP for the {{CLIENT}} token, via the session's TCP socket. */
+/* Client IP for the {{CLIENT}} token, via the session's TCP socket.
+ * ESP-IDF's esp_http_server binds dual-stack AF_INET6 sockets when LWIP_IPV6
+ * is enabled, so unwrap IPv4-mapped ::ffff:a.b.c.d peers cleanly instead of
+ * reading sin6_flowinfo (0.0.0.0) through a sockaddr_in cast. */
 static void client_ip(httpd_req_t *req, char *out, size_t out_len)
 {
+    if (out_len == 0) {
+        return;
+    }
     out[0] = '\0';
     int fd = httpd_req_to_sockfd(req);
     if (fd < 0) {
         return;
     }
-    struct sockaddr_in addr;
+    struct sockaddr_storage addr;
     socklen_t al = sizeof(addr);
-    if (getpeername(fd, (struct sockaddr *)&addr, &al) == 0) {
-        inet_ntop(AF_INET, &addr.sin_addr, out, out_len);
+    if (getpeername(fd, (struct sockaddr *)&addr, &al) != 0) {
+        return;
+    }
+    if (addr.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&addr;
+        inet_ntop(AF_INET, &sin->sin_addr, out, out_len);
+        return;
+    }
+    if (addr.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&addr;
+        const uint8_t *b = sin6->sin6_addr.s6_addr;
+        static const uint8_t v4mapped_prefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF
+        };
+        if (memcmp(b, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0) {
+            struct in_addr v4;
+            memcpy(&v4, b + 12, sizeof(v4));
+            inet_ntop(AF_INET, &v4, out, out_len);
+        } else {
+            inet_ntop(AF_INET6, &sin6->sin6_addr, out, out_len);
+        }
     }
 }
 
@@ -403,8 +428,11 @@ static esp_err_t handle_page_host(httpd_req_t *req, const char *path)
         return httpd_resp_send(req, NULL, 0);
     }
 
-    char ip[16] = "?";
+    char ip[46] = "?";
     client_ip(req, ip, sizeof(ip));
+    if (ip[0] == '\0') {
+        strcpy(ip, "?");
+    }
 
     /* Render {{CLIENT}} -> client IP. Allocate per-request so HTTP (:80) and
      * HTTPS (:443) tasks never race on a shared buffer on dual-core ESP32. */
